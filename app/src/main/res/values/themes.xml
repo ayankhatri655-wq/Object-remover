@@ -1,0 +1,3 @@
+<resources>
+    <style name="Theme.ObjectRemover" parent="android:Theme.Material.NoActionBar" />
+</resources>
