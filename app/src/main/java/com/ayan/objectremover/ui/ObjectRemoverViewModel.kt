@@ -16,6 +16,7 @@ import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.ayan.objectremover.inpaint.AutoObjectSelector
 import com.ayan.objectremover.inpaint.EngineType
 import com.ayan.objectremover.inpaint.FastLocalInpaintingEngine
 import com.ayan.objectremover.inpaint.ModelManager
@@ -33,26 +34,38 @@ import kotlin.math.max
 @Immutable
 data class NormalizedPoint(val x: Float, val y: Float)
 
-@Immutable
-data class MaskStroke(
-    val points: List<NormalizedPoint>,
-    val brushRadiusRatio: Float
-)
+sealed interface MaskAction {
+    data class BrushStroke(
+        val points: List<NormalizedPoint>,
+        val brushRadiusRatio: Float
+    ) : MaskAction
+
+    data class FilledLoop(
+        val points: List<NormalizedPoint>
+    ) : MaskAction
+
+    data class AutoMask(
+        val maskBitmap: Bitmap
+    ) : MaskAction
+}
 
 enum class EditorTool {
     BRUSH,
-    PAN_ZOOM
+    CIRCLE_FILL,
+    AUTO_SELECT
 }
 
 data class ObjectRemoverUiState(
     val originalBitmap: Bitmap? = null,
     val currentBitmap: Bitmap? = null,
-    val strokes: List<MaskStroke> = emptyList(),
-    val activeStroke: MaskStroke? = null,
+    val maskActions: List<MaskAction> = emptyList(),
+    val activeStrokePoints: List<NormalizedPoint> = emptyList(),
     val canUndoBitmap: Boolean = false,
     val brushSizeRatio: Float = 0.045f,
+    val isAdjustingBrushSize: Boolean = false,
     val activeTool: EditorTool = EditorTool.BRUSH,
     val isComparingOriginal: Boolean = false,
+    val isSelectingObject: Boolean = false,
     val isProcessing: Boolean = false,
     val processingProgress: Float = 0f,
     val engineType: EngineType = EngineType.FAST_LOCAL,
@@ -67,6 +80,7 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
     private val modelManager = ModelManager(application.applicationContext)
     private val onnxEngine = OnnxInpaintingEngine(modelManager)
     private val fastLocalEngine = FastLocalInpaintingEngine()
+    private val autoSelector = AutoObjectSelector()
 
     private val bitmapUndoStack = ArrayDeque<Bitmap>()
 
@@ -96,13 +110,14 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
                 _uiState.update { it.copy(statusMessage = "Failed to load selected photo") }
                 return@launch
             }
+            autoSelector.clearCache()
             bitmapUndoStack.clear()
             _uiState.update {
                 it.copy(
                     originalBitmap = bitmap,
                     currentBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false),
-                    strokes = emptyList(),
-                    activeStroke = null,
+                    maskActions = emptyList(),
+                    activeStrokePoints = emptyList(),
                     canUndoBitmap = false,
                     activeTool = EditorTool.BRUSH,
                     statusMessage = null
@@ -112,11 +127,20 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun setBrushSizeRatio(ratio: Float) {
-        _uiState.update { it.copy(brushSizeRatio = ratio.coerceIn(0.01f, 0.14f)) }
+        _uiState.update {
+            it.copy(
+                brushSizeRatio = ratio.coerceIn(0.01f, 0.14f),
+                isAdjustingBrushSize = true
+            )
+        }
+    }
+
+    fun finishAdjustingBrushSize() {
+        _uiState.update { it.copy(isAdjustingBrushSize = false) }
     }
 
     fun setActiveTool(tool: EditorTool) {
-        _uiState.update { it.copy(activeTool = tool) }
+        _uiState.update { it.copy(activeTool = tool, activeStrokePoints = emptyList()) }
     }
 
     fun setComparingOriginal(comparing: Boolean) {
@@ -132,39 +156,73 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun startStroke(point: NormalizedPoint) {
-        val ratio = _uiState.value.brushSizeRatio
-        _uiState.update {
-            it.copy(activeStroke = MaskStroke(listOf(point), ratio))
-        }
+        _uiState.update { it.copy(activeStrokePoints = listOf(point)) }
     }
 
     fun appendStrokePoint(point: NormalizedPoint) {
         _uiState.update { state ->
-            val current = state.activeStroke ?: return@update state
-            state.copy(activeStroke = current.copy(points = current.points + point))
+            if (state.activeStrokePoints.isEmpty()) return@update state
+            state.copy(activeStrokePoints = state.activeStrokePoints + point)
         }
+    }
+
+    fun cancelActiveStroke() {
+        _uiState.update { it.copy(activeStrokePoints = emptyList()) }
     }
 
     fun finishStroke() {
         _uiState.update { state ->
-            val finished = state.activeStroke ?: return@update state
-            if (finished.points.isEmpty()) {
-                state.copy(activeStroke = null)
-            } else {
-                state.copy(
-                    strokes = state.strokes + finished,
-                    activeStroke = null
-                )
+            val pts = state.activeStrokePoints
+            if (pts.isEmpty()) {
+                return@update state.copy(activeStrokePoints = emptyList())
+            }
+            val action: MaskAction = when (state.activeTool) {
+                EditorTool.CIRCLE_FILL -> {
+                    if (pts.size >= 3) {
+                        MaskAction.FilledLoop(pts)
+                    } else {
+                        MaskAction.BrushStroke(pts, state.brushSizeRatio)
+                    }
+                }
+                else -> MaskAction.BrushStroke(pts, state.brushSizeRatio)
+            }
+            state.copy(
+                maskActions = state.maskActions + action,
+                activeStrokePoints = emptyList()
+            )
+        }
+    }
+
+    fun selectObjectAt(point: NormalizedPoint) {
+        val current = _uiState.value.currentBitmap ?: return
+        if (_uiState.value.isSelectingObject || _uiState.value.isProcessing) return
+
+        viewModelScope.launch {
+            _uiState.update { it.copy(isSelectingObject = true) }
+            val maskBitmap = autoSelector.selectObjectAt(current, point.x, point.y)
+            _uiState.update { state ->
+                if (maskBitmap != null) {
+                    state.copy(
+                        maskActions = state.maskActions + MaskAction.AutoMask(maskBitmap),
+                        isSelectingObject = false
+                    )
+                } else {
+                    state.copy(
+                        isSelectingObject = false,
+                        statusMessage = "No object found there — try Brush or Circle Fill"
+                    )
+                }
             }
         }
     }
 
     fun undo() {
         val state = _uiState.value
-        if (state.strokes.isNotEmpty()) {
-            _uiState.update { it.copy(strokes = it.strokes.dropLast(1)) }
+        if (state.maskActions.isNotEmpty()) {
+            _uiState.update { it.copy(maskActions = it.maskActions.dropLast(1)) }
         } else if (bitmapUndoStack.isNotEmpty()) {
             val previous = bitmapUndoStack.removeLast()
+            autoSelector.clearCache()
             _uiState.update {
                 it.copy(
                     currentBitmap = previous,
@@ -175,19 +233,19 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
     }
 
     fun clearMask() {
-        _uiState.update { it.copy(strokes = emptyList(), activeStroke = null) }
+        _uiState.update { it.copy(maskActions = emptyList(), activeStrokePoints = emptyList()) }
     }
 
     fun removeObject() {
         val state = _uiState.value
         val source = state.currentBitmap ?: return
-        if (state.strokes.isEmpty() || state.isProcessing) return
+        if (state.maskActions.isEmpty() || state.isProcessing) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isProcessing = true, processingProgress = 0.05f) }
 
             val maskBitmap = withContext(Dispatchers.Default) {
-                renderMaskBitmap(source.width, source.height, state.strokes)
+                renderMaskBitmap(source.width, source.height, state.maskActions)
             }
 
             val engine = if (state.engineType == EngineType.ONNX_AI && state.modelStatus.isAvailable) {
@@ -209,11 +267,12 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
                 if (bitmapUndoStack.size > 8) {
                     bitmapUndoStack.removeFirst()
                 }
+                autoSelector.clearCache()
                 _uiState.update {
                     it.copy(
                         currentBitmap = outputBitmap,
-                        strokes = emptyList(),
-                        activeStroke = null,
+                        maskActions = emptyList(),
+                        activeStrokePoints = emptyList(),
                         canUndoBitmap = bitmapUndoStack.isNotEmpty(),
                         isProcessing = false,
                         processingProgress = 0f,
@@ -314,40 +373,56 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
         _uiState.update { it.copy(statusMessage = null) }
     }
 
-    private fun renderMaskBitmap(width: Int, height: Int, strokes: List<MaskStroke>): Bitmap {
+    private fun renderMaskBitmap(width: Int, height: Int, actions: List<MaskAction>): Bitmap {
         val mask = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(mask)
         canvas.drawColor(Color.TRANSPARENT)
 
         val minDim = minOf(width, height).toFloat()
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.STROKE
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
             style = Paint.Style.FILL
         }
 
-        for (stroke in strokes) {
-            if (stroke.points.isEmpty()) continue
-            val strokePx = (stroke.brushRadiusRatio * minDim) * 2f
-            paint.strokeWidth = strokePx
-
-            if (stroke.points.size == 1) {
-                val pt = stroke.points[0]
-                canvas.drawCircle(pt.x * width, pt.y * height, strokePx * 0.5f, dotPaint)
-            } else {
-                val path = Path()
-                val first = stroke.points[0]
-                path.moveTo(first.x * width, first.y * height)
-                for (i in 1 until stroke.points.size) {
-                    val p = stroke.points[i]
-                    path.lineTo(p.x * width, p.y * height)
+        for (action in actions) {
+            when (action) {
+                is MaskAction.BrushStroke -> {
+                    if (action.points.isEmpty()) continue
+                    val strokePx = (action.brushRadiusRatio * minDim) * 2f
+                    strokePaint.strokeWidth = strokePx
+                    if (action.points.size == 1) {
+                        val pt = action.points[0]
+                        canvas.drawCircle(pt.x * width, pt.y * height, strokePx * 0.5f, fillPaint)
+                    } else {
+                        val path = Path().apply {
+                            moveTo(action.points[0].x * width, action.points[0].y * height)
+                            for (i in 1 until action.points.size) {
+                                lineTo(action.points[i].x * width, action.points[i].y * height)
+                            }
+                        }
+                        canvas.drawPath(path, strokePaint)
+                    }
                 }
-                canvas.drawPath(path, paint)
+                is MaskAction.FilledLoop -> {
+                    if (action.points.size < 3) continue
+                    val path = Path().apply {
+                        moveTo(action.points[0].x * width, action.points[0].y * height)
+                        for (i in 1 until action.points.size) {
+                            lineTo(action.points[i].x * width, action.points[i].y * height)
+                        }
+                        close()
+                    }
+                    canvas.drawPath(path, fillPaint)
+                }
+                is MaskAction.AutoMask -> {
+                    canvas.drawBitmap(action.maskBitmap, 0f, 0f, null)
+                }
             }
         }
         return mask
@@ -431,5 +506,6 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
     override fun onCleared() {
         super.onCleared()
         onnxEngine.close()
+        autoSelector.close()
     }
 }

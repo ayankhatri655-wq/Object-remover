@@ -26,10 +26,10 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Download MI-GAN ONNX model for bundled APK
+      - name: Download LaMa ONNX model for bundled APK
         run: |
           mkdir -p app/src/main/assets
-          curl -fL "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" -o app/src/main/assets/inpaint.onnx
+          curl -fL "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx" -o app/src/main/assets/inpaint.onnx
           ls -lh app/src/main/assets/inpaint.onnx
 
       - name: Run unit tests

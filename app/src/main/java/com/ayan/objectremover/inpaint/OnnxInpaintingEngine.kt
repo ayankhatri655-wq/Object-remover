@@ -52,8 +52,8 @@ class OnnxInpaintingEngine(
         }
 
         val session = if (modelManager.hasBundledAsset()) {
-            val bytes = modelManager.readBundledAssetBytes()
-            ortEnv.createSession(bytes, options)
+            val file = modelManager.getOrExtractBundledAssetFile()
+            ortEnv.createSession(file.absolutePath, options)
         } else {
             val file = modelManager.getModelFileOrNull()
                 ?: error("ONNX model file not found")
@@ -80,8 +80,8 @@ class OnnxInpaintingEngine(
                 source = source,
                 maskBitmap = mask,
                 modelInputSize = inputSize,
-                dilationRadius = 6,
-                featherRadius = 8,
+                dilationRadius = 8,
+                featherRadius = 10,
                 onProgress = onProgress
             ) { cropSource, dilatedMask ->
                 runFloatModelOnPatch(session, cropSource, dilatedMask, inputSize)
@@ -341,6 +341,12 @@ class OnnxInpaintingEngine(
         }
     }
 
+    private enum class OutputScale {
+        NEG_ONE_TO_ONE,
+        ZERO_TO_ONE,
+        ZERO_TO_255
+    }
+
     @Suppress("UNCHECKED_CAST")
     private fun decodeFloatOutput(outputValue: Any?, size: Int): Bitmap {
         val outPixels = IntArray(size * size)
@@ -354,25 +360,25 @@ class OnnxInpaintingEngine(
             val rPlane = batch[0]
             val gPlane = batch[1]
             val bPlane = batch[2]
-            val usesNegOneToOne = detectNegOneToOne(rPlane)
+            val scale = detectScaleNchw(rPlane)
             for (y in 0 until size) {
                 val row = y * size
                 for (x in 0 until size) {
-                    val r = denormalize(rPlane[y][x], usesNegOneToOne)
-                    val g = denormalize(gPlane[y][x], usesNegOneToOne)
-                    val b = denormalize(bPlane[y][x], usesNegOneToOne)
+                    val r = denormalize(rPlane[y][x], scale)
+                    val g = denormalize(gPlane[y][x], scale)
+                    val b = denormalize(bPlane[y][x], scale)
                     outPixels[row + x] = Color.rgb(r, g, b)
                 }
             }
         } else {
-            val usesNegOneToOne = batch[0][0][0] < -0.05f
+            val scale = detectScaleNhwc(batch)
             for (y in 0 until size) {
                 val row = y * size
                 for (x in 0 until size) {
                     val px = batch[y][x]
-                    val r = denormalize(px[0], usesNegOneToOne)
-                    val g = denormalize(px[1], usesNegOneToOne)
-                    val b = denormalize(px[2], usesNegOneToOne)
+                    val r = denormalize(px[0], scale)
+                    val g = denormalize(px[1], scale)
+                    val b = denormalize(px[2], scale)
                     outPixels[row + x] = Color.rgb(r, g, b)
                 }
             }
@@ -381,22 +387,45 @@ class OnnxInpaintingEngine(
         return Bitmap.createBitmap(outPixels, size, size, Bitmap.Config.ARGB_8888)
     }
 
-    private fun detectNegOneToOne(plane: Array<FloatArray>): Boolean {
-        for (y in plane.indices step 16) {
-            for (x in plane[y].indices step 16) {
-                if (plane[y][x] < -0.05f) return true
+    private fun detectScaleNchw(plane: Array<FloatArray>): OutputScale {
+        var minVal = Float.MAX_VALUE
+        var maxVal = -Float.MAX_VALUE
+        for (y in plane.indices step 8) {
+            for (x in plane[y].indices step 8) {
+                val v = plane[y][x]
+                if (v < minVal) minVal = v
+                if (v > maxVal) maxVal = v
             }
         }
-        return false
+        return when {
+            maxVal > 2.0f -> OutputScale.ZERO_TO_255
+            minVal < -0.05f -> OutputScale.NEG_ONE_TO_ONE
+            else -> OutputScale.ZERO_TO_ONE
+        }
     }
 
-    private fun denormalize(value: Float, negOneToOne: Boolean): Int {
-        val scaled = if (negOneToOne) {
-            ((value + 1f) * 127.5f)
-        } else if (value <= 1.5f && value >= -0.2f) {
-            value * 255f
-        } else {
-            value
+    private fun detectScaleNhwc(batch: Array<Array<FloatArray>>): OutputScale {
+        var minVal = Float.MAX_VALUE
+        var maxVal = -Float.MAX_VALUE
+        for (y in batch.indices step 8) {
+            for (x in batch[y].indices step 8) {
+                val v = batch[y][x][0]
+                if (v < minVal) minVal = v
+                if (v > maxVal) maxVal = v
+            }
+        }
+        return when {
+            maxVal > 2.0f -> OutputScale.ZERO_TO_255
+            minVal < -0.05f -> OutputScale.NEG_ONE_TO_ONE
+            else -> OutputScale.ZERO_TO_ONE
+        }
+    }
+
+    private fun denormalize(value: Float, scale: OutputScale): Int {
+        val scaled = when (scale) {
+            OutputScale.NEG_ONE_TO_ONE -> (value + 1f) * 127.5f
+            OutputScale.ZERO_TO_ONE -> value * 255f
+            OutputScale.ZERO_TO_255 -> value
         }
         return scaled.roundToInt().coerceIn(0, 255)
     }

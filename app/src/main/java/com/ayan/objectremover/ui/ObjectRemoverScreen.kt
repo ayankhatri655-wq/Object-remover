@@ -22,14 +22,15 @@ import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -123,7 +124,7 @@ fun ObjectRemoverScreen(
                         }
                         IconButton(
                             onClick = viewModel::undo,
-                            enabled = state.strokes.isNotEmpty() || state.canUndoBitmap
+                            enabled = state.maskActions.isNotEmpty() || state.canUndoBitmap
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
                         }
@@ -142,6 +143,7 @@ fun ObjectRemoverScreen(
                 EditorBottomBar(
                     state = state,
                     onBrushSizeChange = viewModel::setBrushSizeRatio,
+                    onBrushSizeChangeFinished = viewModel::finishAdjustingBrushSize,
                     onToolChange = viewModel::setActiveTool,
                     onClearMask = viewModel::clearMask,
                     onRemoveObject = viewModel::removeObject,
@@ -174,16 +176,20 @@ fun ObjectRemoverScreen(
             } else {
                 EditorCanvas(
                     bitmap = displayBitmap,
-                    strokes = state.strokes,
-                    activeStroke = state.activeStroke,
+                    maskActions = state.maskActions,
+                    activeStrokePoints = state.activeStrokePoints,
+                    brushSizeRatio = state.brushSizeRatio,
+                    isAdjustingBrushSize = state.isAdjustingBrushSize,
                     activeTool = state.activeTool,
                     showMaskOverlay = !state.isComparingOriginal,
                     onStrokeStart = viewModel::startStroke,
                     onStrokeDrag = viewModel::appendStrokePoint,
-                    onStrokeEnd = viewModel::finishStroke
+                    onStrokeEnd = viewModel::finishStroke,
+                    onStrokeCancel = viewModel::cancelActiveStroke,
+                    onAutoSelectTap = viewModel::selectObjectAt
                 )
 
-                if (state.isProcessing) {
+                if (state.isProcessing || state.isSelectingObject) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
                         shape = MaterialTheme.shapes.medium,
@@ -195,12 +201,19 @@ fun ObjectRemoverScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier.padding(20.dp)
                         ) {
-                            CircularProgressIndicator(
-                                progress = { state.processingProgress },
-                                modifier = Modifier.size(44.dp)
-                            )
+                            if (state.isProcessing) {
+                                CircularProgressIndicator(
+                                    progress = { state.processingProgress },
+                                    modifier = Modifier.size(44.dp)
+                                )
+                            } else {
+                                CircularProgressIndicator(modifier = Modifier.size(36.dp))
+                            }
                             Spacer(modifier = Modifier.height(12.dp))
-                            Text("Removing object...", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                if (state.isProcessing) "Removing object..." else "Detecting object...",
+                                style = MaterialTheme.typography.bodyMedium
+                            )
                         }
                     }
                 }
@@ -235,7 +248,7 @@ private fun EmptyPhotoState(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Pick a photo, brush over any unwanted object, and erase it privately on your device.",
+            text = "Pick a photo, tap an object, circle it, or brush over it to erase locally on your phone.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
@@ -259,6 +272,7 @@ private fun EmptyPhotoState(
 private fun EditorBottomBar(
     state: ObjectRemoverUiState,
     onBrushSizeChange: (Float) -> Unit,
+    onBrushSizeChangeFinished: () -> Unit,
     onToolChange: (EditorTool) -> Unit,
     onClearMask: () -> Unit,
     onRemoveObject: () -> Unit,
@@ -272,7 +286,7 @@ private fun EditorBottomBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             if (state.isProcessing) {
                 LinearProgressIndicator(
@@ -283,27 +297,86 @@ private fun EditorBottomBar(
                 )
             }
 
+            // Tool selector row: Brush | Circle Fill | Auto Select
             Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Text("Brush", style = MaterialTheme.typography.labelMedium)
-                Slider(
-                    value = state.brushSizeRatio,
-                    onValueChange = onBrushSizeChange,
-                    valueRange = 0.01f..0.12f,
-                    modifier = Modifier
-                        .weight(1f)
-                        .padding(horizontal = 12.dp)
+                FilterChip(
+                    selected = state.activeTool == EditorTool.BRUSH,
+                    onClick = { onToolChange(EditorTool.BRUSH) },
+                    label = { Text("Brush", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.Brush,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 )
+                FilterChip(
+                    selected = state.activeTool == EditorTool.CIRCLE_FILL,
+                    onClick = { onToolChange(EditorTool.CIRCLE_FILL) },
+                    label = { Text("Circle", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.RadioButtonUnchecked,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+                FilterChip(
+                    selected = state.activeTool == EditorTool.AUTO_SELECT,
+                    onClick = { onToolChange(EditorTool.AUTO_SELECT) },
+                    label = { Text("Auto", style = MaterialTheme.typography.labelSmall) },
+                    leadingIcon = {
+                        Icon(
+                            Icons.Default.TouchApp,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                )
+                Spacer(modifier = Modifier.weight(1f))
                 AssistChip(
                     onClick = onOpenModelSettings,
                     label = {
                         Text(
-                            if (state.engineType == EngineType.ONNX_AI) "ONNX AI" else "Fast Local",
+                            if (state.engineType == EngineType.ONNX_AI) "AI" else "Local",
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
+                )
+            }
+
+            if (state.activeTool == EditorTool.BRUSH) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Size", style = MaterialTheme.typography.labelMedium)
+                    Slider(
+                        value = state.brushSizeRatio,
+                        onValueChange = onBrushSizeChange,
+                        onValueChangeFinished = onBrushSizeChangeFinished,
+                        valueRange = 0.01f..0.12f,
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 12.dp)
+                    )
+                }
+            } else {
+                Text(
+                    text = if (state.activeTool == EditorTool.CIRCLE_FILL) {
+                        "Draw a circle around an object to fill it • Pinch with 2 fingers to zoom"
+                    } else {
+                        "Tap any object to auto-select it • Pinch with 2 fingers to zoom"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 6.dp)
                 )
             }
 
@@ -312,27 +385,9 @@ private fun EditorBottomBar(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                FilledTonalIconButton(
-                    onClick = {
-                        onToolChange(
-                            if (state.activeTool == EditorTool.BRUSH) EditorTool.PAN_ZOOM
-                            else EditorTool.BRUSH
-                        )
-                    }
-                ) {
-                    Icon(
-                        imageVector = if (state.activeTool == EditorTool.BRUSH) {
-                            Icons.Default.Brush
-                        } else {
-                            Icons.Default.PanTool
-                        },
-                        contentDescription = "Toggle Brush / Pan"
-                    )
-                }
-
                 IconButton(
                     onClick = onClearMask,
-                    enabled = state.strokes.isNotEmpty()
+                    enabled = state.maskActions.isNotEmpty()
                 ) {
                     Icon(Icons.Default.Clear, contentDescription = "Clear Mask")
                 }
@@ -365,7 +420,7 @@ private fun EditorBottomBar(
 
                 Button(
                     onClick = onRemoveObject,
-                    enabled = state.strokes.isNotEmpty() && !state.isProcessing
+                    enabled = state.maskActions.isNotEmpty() && !state.isProcessing
                 ) {
                     Icon(Icons.Default.AutoFixHigh, contentDescription = null)
                     Spacer(modifier = Modifier.width(6.dp))

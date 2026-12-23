@@ -77,6 +77,38 @@ class ModelManager(private val context: Context) {
         return context.assets.open(MODEL_FILENAME).use { it.readBytes() }
     }
 
+    /**
+     * Copies the bundled ONNX asset to internal storage once so ONNX Runtime can
+     * memory-map it natively without allocating a 200+ MB Java ByteArray on the heap.
+     */
+    fun getOrExtractBundledAssetFile(): File {
+        val outFile = File(modelsDir, "bundled_$MODEL_FILENAME")
+        val assetFd = try {
+            context.assets.openFd(MODEL_FILENAME)
+        } catch (_: Exception) {
+            null
+        }
+        val expectedLength = assetFd?.length ?: -1L
+        assetFd?.close()
+
+        if (outFile.exists() && expectedLength > 0 && outFile.length() == expectedLength) {
+            return outFile
+        }
+
+        val tempFile = File(modelsDir, "bundled_$MODEL_FILENAME.tmp")
+        context.assets.open(MODEL_FILENAME).use { input ->
+            FileOutputStream(tempFile).use { output ->
+                input.copyTo(output, bufferSize = 64 * 1024)
+            }
+        }
+        if (outFile.exists()) outFile.delete()
+        if (!tempFile.renameTo(outFile)) {
+            tempFile.copyTo(outFile, overwrite = true)
+            tempFile.delete()
+        }
+        return outFile
+    }
+
     suspend fun importModelFromUri(uri: Uri): Result<ModelStatus> = withContext(Dispatchers.IO) {
         runCatching {
             val tempFile = File(modelsDir, "$MODEL_FILENAME.tmp")
@@ -153,6 +185,8 @@ class ModelManager(private val context: Context) {
 
     companion object {
         const val MODEL_FILENAME = "inpaint.onnx"
+        const val RECOMMENDED_LAMA_URL =
+            "https://huggingface.co/Carve/LaMa-ONNX/resolve/main/lama_fp32.onnx"
         const val RECOMMENDED_MIGAN_URL =
             "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx"
     }

@@ -98,10 +98,16 @@ fun ModelSettingsDialog(
 
                 if (!modelStatus.isAvailable && !isDownloading) {
                     Button(
+                        onClick = { onDownloadFromUrl(ModelManager.RECOMMENDED_LAMA_URL) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Download LaMa AI (208 MB, Best Quality)")
+                    }
+                    OutlinedButton(
                         onClick = { onDownloadFromUrl(ModelManager.RECOMMENDED_MIGAN_URL) },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Download MI-GAN AI Model (28 MB)")
+                        Text("Download MI-GAN AI (28 MB, Fast)")
                     }
                 }
 
