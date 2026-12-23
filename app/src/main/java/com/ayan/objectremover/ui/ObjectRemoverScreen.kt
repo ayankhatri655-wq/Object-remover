@@ -26,6 +26,7 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -74,6 +75,12 @@ fun ObjectRemoverScreen(
         if (uri != null) viewModel.loadImage(uri)
     }
 
+    val videoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) viewModel.loadVideo(uri)
+    }
+
     val modelFilePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -120,7 +127,16 @@ fun ObjectRemoverScreen(
                                 )
                             }
                         ) {
-                            Icon(Icons.Default.PhotoLibrary, contentDescription = "Change Photo")
+                            Icon(Icons.Default.PhotoLibrary, contentDescription = "Pick Photo")
+                        }
+                        IconButton(
+                            onClick = {
+                                videoPicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
+                                )
+                            }
+                        ) {
+                            Icon(Icons.Default.VideoLibrary, contentDescription = "Pick Video")
                         }
                         IconButton(
                             onClick = viewModel::undo,
@@ -128,11 +144,13 @@ fun ObjectRemoverScreen(
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
                         }
-                        IconButton(
-                            onClick = viewModel::saveToGallery,
-                            enabled = !state.isProcessing
-                        ) {
-                            Icon(Icons.Default.Download, contentDescription = "Save")
+                        if (state.videoInfo == null) {
+                            IconButton(
+                                onClick = viewModel::saveToGallery,
+                                enabled = !state.isProcessing
+                            ) {
+                                Icon(Icons.Default.Download, contentDescription = "Save")
+                            }
                         }
                     }
                 }
@@ -144,6 +162,7 @@ fun ObjectRemoverScreen(
                     state = state,
                     onBrushSizeChange = viewModel::setBrushSizeRatio,
                     onBrushSizeChangeFinished = viewModel::finishAdjustingBrushSize,
+                    onVideoScrub = viewModel::scrubVideo,
                     onToolChange = viewModel::setActiveTool,
                     onClearMask = viewModel::clearMask,
                     onRemoveObject = viewModel::removeObject,
@@ -169,6 +188,11 @@ fun ObjectRemoverScreen(
                     onPickPhoto = {
                         photoPicker.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    onPickVideo = {
+                        videoPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)
                         )
                     },
                     onOpenModelSettings = { showModelDialog = true }
@@ -211,7 +235,12 @@ fun ObjectRemoverScreen(
                             }
                             Spacer(modifier = Modifier.height(12.dp))
                             Text(
-                                if (state.isProcessing) "Removing object..." else "Detecting object...",
+                                when {
+                                    state.isProcessing && state.processingDetail != null ->
+                                        "Removing from video (${state.processingDetail})..."
+                                    state.isProcessing -> "Removing object..."
+                                    else -> "Detecting object..."
+                                },
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
@@ -225,6 +254,7 @@ fun ObjectRemoverScreen(
 @Composable
 private fun EmptyPhotoState(
     onPickPhoto: () -> Unit,
+    onPickVideo: () -> Unit,
     onOpenModelSettings: () -> Unit
 ) {
     Column(
@@ -248,7 +278,7 @@ private fun EmptyPhotoState(
         )
         Spacer(modifier = Modifier.height(8.dp))
         Text(
-            text = "Pick a photo, tap an object, circle it, or brush over it to erase locally on your phone.",
+            text = "Pick a photo or short video clip, mark arrows/text/objects, and erase locally on your phone.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center
@@ -259,7 +289,13 @@ private fun EmptyPhotoState(
             Spacer(modifier = Modifier.width(8.dp))
             Text("Select Photo")
         }
-        Spacer(modifier = Modifier.height(12.dp))
+        Spacer(modifier = Modifier.height(10.dp))
+        OutlinedButton(onClick = onPickVideo) {
+            Icon(Icons.Default.VideoLibrary, contentDescription = null)
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Select Video (Short Clip)")
+        }
+        Spacer(modifier = Modifier.height(10.dp))
         OutlinedButton(onClick = onOpenModelSettings) {
             Icon(Icons.Default.Tune, contentDescription = null)
             Spacer(modifier = Modifier.width(8.dp))
@@ -273,6 +309,7 @@ private fun EditorBottomBar(
     state: ObjectRemoverUiState,
     onBrushSizeChange: (Float) -> Unit,
     onBrushSizeChangeFinished: () -> Unit,
+    onVideoScrub: (Long) -> Unit,
     onToolChange: (EditorTool) -> Unit,
     onClearMask: () -> Unit,
     onRemoveObject: () -> Unit,
@@ -295,6 +332,30 @@ private fun EditorBottomBar(
                         .fillMaxWidth()
                         .padding(bottom = 8.dp)
                 )
+            }
+
+            if (state.videoInfo != null) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        "${"%.1f".format(state.videoScrubMs / 1000f)}s",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                    Slider(
+                        value = state.videoScrubMs.toFloat(),
+                        onValueChange = { onVideoScrub(it.toLong()) },
+                        valueRange = 0f..state.videoInfo.durationMs.coerceAtLeast(1L).toFloat(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 10.dp)
+                    )
+                    Text(
+                        "${"%.1f".format(state.videoInfo.durationMs / 1000f)}s",
+                        style = MaterialTheme.typography.labelSmall
+                    )
+                }
             }
 
             // Tool selector row: Brush | Circle Fill | Auto Select

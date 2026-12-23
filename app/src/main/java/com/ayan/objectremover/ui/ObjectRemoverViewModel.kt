@@ -22,6 +22,10 @@ import com.ayan.objectremover.inpaint.FastLocalInpaintingEngine
 import com.ayan.objectremover.inpaint.ModelManager
 import com.ayan.objectremover.inpaint.ModelStatus
 import com.ayan.objectremover.inpaint.OnnxInpaintingEngine
+import com.ayan.objectremover.inpaint.VideoInfo
+import com.ayan.objectremover.inpaint.VideoObjectRemover
+import java.io.File
+import java.io.FileInputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -68,6 +72,9 @@ data class ObjectRemoverUiState(
     val isSelectingObject: Boolean = false,
     val isProcessing: Boolean = false,
     val processingProgress: Float = 0f,
+    val processingDetail: String? = null,
+    val videoInfo: VideoInfo? = null,
+    val videoScrubMs: Long = 0L,
     val engineType: EngineType = EngineType.FAST_LOCAL,
     val modelStatus: ModelStatus = ModelStatus(false, "No ONNX model loaded"),
     val isDownloadingModel: Boolean = false,
@@ -81,6 +88,7 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
     private val onnxEngine = OnnxInpaintingEngine(modelManager)
     private val fastLocalEngine = FastLocalInpaintingEngine()
     private val autoSelector = AutoObjectSelector()
+    private val videoRemover = VideoObjectRemover(application.applicationContext)
 
     private val bitmapUndoStack = ArrayDeque<Bitmap>()
 
@@ -116,11 +124,59 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
                 it.copy(
                     originalBitmap = bitmap,
                     currentBitmap = bitmap.copy(Bitmap.Config.ARGB_8888, false),
+                    videoInfo = null,
+                    videoScrubMs = 0L,
                     maskActions = emptyList(),
                     activeStrokePoints = emptyList(),
                     canUndoBitmap = false,
                     activeTool = EditorTool.BRUSH,
                     statusMessage = null
+                )
+            }
+        }
+    }
+
+    fun loadVideo(uri: Uri) {
+        viewModelScope.launch {
+            val info = videoRemover.inspectVideo(uri)
+            if (info == null) {
+                _uiState.update { it.copy(statusMessage = "Failed to load selected video") }
+                return@launch
+            }
+            val frame = videoRemover.extractPreviewFrame(uri, 0L)
+            if (frame == null) {
+                _uiState.update { it.copy(statusMessage = "Unable to decode video preview frame") }
+                return@launch
+            }
+            autoSelector.clearCache()
+            bitmapUndoStack.clear()
+            _uiState.update {
+                it.copy(
+                    originalBitmap = frame,
+                    currentBitmap = frame.copy(Bitmap.Config.ARGB_8888, false),
+                    videoInfo = info,
+                    videoScrubMs = 0L,
+                    maskActions = emptyList(),
+                    activeStrokePoints = emptyList(),
+                    canUndoBitmap = false,
+                    activeTool = EditorTool.BRUSH,
+                    statusMessage = "Video loaded (${"%.1f".format(info.durationMs / 1000f)}s • ${info.totalFrames} frames)"
+                )
+            }
+        }
+    }
+
+    fun scrubVideo(timeMs: Long) {
+        val info = _uiState.value.videoInfo ?: return
+        val clamped = timeMs.coerceIn(0L, info.durationMs)
+        _uiState.update { it.copy(videoScrubMs = clamped) }
+        viewModelScope.launch {
+            val frame = videoRemover.extractPreviewFrame(info.uri, clamped) ?: return@launch
+            autoSelector.clearCache()
+            _uiState.update {
+                it.copy(
+                    originalBitmap = frame,
+                    currentBitmap = frame.copy(Bitmap.Config.ARGB_8888, false)
                 )
             }
         }
@@ -241,8 +297,16 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
         val source = state.currentBitmap ?: return
         if (state.maskActions.isEmpty() || state.isProcessing) return
 
+        val videoInfo = state.videoInfo
+        if (videoInfo != null) {
+            processVideoRemoval(videoInfo, source, state)
+            return
+        }
+
         viewModelScope.launch {
-            _uiState.update { it.copy(isProcessing = true, processingProgress = 0.05f) }
+            _uiState.update {
+                it.copy(isProcessing = true, processingProgress = 0.05f, processingDetail = null)
+            }
 
             val maskBitmap = withContext(Dispatchers.Default) {
                 renderMaskBitmap(source.width, source.height, state.maskActions)
@@ -284,10 +348,122 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
                     it.copy(
                         isProcessing = false,
                         processingProgress = 0f,
+                        processingDetail = null,
                         statusMessage = "Inpainting failed: ${err.message ?: "Unknown error"}"
                     )
                 }
             }
+        }
+    }
+
+    private fun processVideoRemoval(
+        videoInfo: VideoInfo,
+        previewFrame: Bitmap,
+        state: ObjectRemoverUiState
+    ) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isProcessing = true,
+                    processingProgress = 0.01f,
+                    processingDetail = "Preparing video..."
+                )
+            }
+
+            val maskBitmap = withContext(Dispatchers.Default) {
+                renderMaskBitmap(previewFrame.width, previewFrame.height, state.maskActions)
+            }
+
+            val engine = if (state.engineType == EngineType.ONNX_AI && state.modelStatus.isAvailable) {
+                onnxEngine
+            } else {
+                fastLocalEngine
+            }
+
+            val outDir = File(getApplication<Application>().cacheDir, "video_out").apply { mkdirs() }
+            val outFile = File(outDir, "ObjectRemover_${System.currentTimeMillis()}.mp4")
+
+            val result = videoRemover.processVideo(
+                videoInfo = videoInfo,
+                maskBitmap = maskBitmap,
+                engine = engine,
+                outputFile = outFile
+            ) { currentFrame, totalFrames ->
+                _uiState.update {
+                    it.copy(
+                        processingProgress = currentFrame.toFloat() / totalFrames.coerceAtLeast(1),
+                        processingDetail = "Frame $currentFrame / $totalFrames"
+                    )
+                }
+            }
+
+            maskBitmap.recycle()
+
+            result.onSuccess { file ->
+                val saved = withContext(Dispatchers.IO) {
+                    writeVideoToMediaStore(file)
+                }
+                file.delete()
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        processingProgress = 0f,
+                        processingDetail = null,
+                        statusMessage = if (saved) {
+                            "Video saved to Movies/ObjectRemover"
+                        } else {
+                            "Video processed, but failed to save to Gallery"
+                        }
+                    )
+                }
+            }.onFailure { err ->
+                outFile.delete()
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        processingProgress = 0f,
+                        processingDetail = null,
+                        statusMessage = "Video failed: ${err.message ?: "Unknown error"}"
+                    )
+                }
+            }
+        }
+    }
+
+    private fun writeVideoToMediaStore(videoFile: File): Boolean {
+        val resolver = getApplication<Application>().contentResolver
+        val filename = "ObjectRemover_${System.currentTimeMillis()}.mp4"
+        val values = ContentValues().apply {
+            put(MediaStore.Video.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(
+                    MediaStore.Video.Media.RELATIVE_PATH,
+                    "${Environment.DIRECTORY_MOVIES}/ObjectRemover"
+                )
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+        }
+
+        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return false
+
+        return try {
+            resolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(videoFile).use { input ->
+                    input.copyTo(out, bufferSize = 64 * 1024)
+                }
+            } ?: return false
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Video.Media.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            }
+            true
+        } catch (_: Exception) {
+            resolver.delete(uri, null, null)
+            false
         }
     }
 
