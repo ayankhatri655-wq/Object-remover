@@ -153,5 +153,7 @@ class ModelManager(private val context: Context) {
 
     companion object {
         const val MODEL_FILENAME = "inpaint.onnx"
+        const val RECOMMENDED_MIGAN_URL =
+            "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx"
     }
 }

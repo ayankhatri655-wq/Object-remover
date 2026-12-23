@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.ayan.objectremover.inpaint.EngineType
+import com.ayan.objectremover.inpaint.ModelManager
 import com.ayan.objectremover.inpaint.ModelStatus
 
 @Composable
@@ -94,6 +95,15 @@ fun ModelSettingsDialog(
                 }
 
                 Spacer(modifier = Modifier.height(4.dp))
+
+                if (!modelStatus.isAvailable && !isDownloading) {
+                    Button(
+                        onClick = { onDownloadFromUrl(ModelManager.RECOMMENDED_MIGAN_URL) },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Download MI-GAN AI Model (28 MB)")
+                    }
+                }
 
                 OutlinedButton(
                     onClick = onImportOnnxFile,

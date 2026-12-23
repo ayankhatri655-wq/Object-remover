@@ -16,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -25,6 +25,12 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
+
+      - name: Download MI-GAN ONNX model for bundled APK
+        run: |
+          mkdir -p app/src/main/assets
+          curl -fL "https://huggingface.co/andraniksargsyan/migan/resolve/main/migan_pipeline_v2.onnx" -o app/src/main/assets/inpaint.onnx
+          ls -lh app/src/main/assets/inpaint.onnx
 
       - name: Run unit tests
         run: gradle testDebugUnitTest
