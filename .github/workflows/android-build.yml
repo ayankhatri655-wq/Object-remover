@@ -7,6 +7,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -43,3 +46,27 @@ jobs:
         with:
           name: app-debug-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+
+      - name: Sign APK with Persistent Keystore
+        env:
+          BGS_KEYSTORE_BASE64: ${{ secrets.BGS_KEYSTORE_BASE64 }}
+          BGS_KEYSTORE_PASSWORD: ${{ secrets.BGS_KEYSTORE_PASSWORD }}
+          BGS_KEY_ALIAS: ${{ secrets.BGS_KEY_ALIAS }}
+          BGS_KEY_PASSWORD: ${{ secrets.BGS_KEY_PASSWORD }}
+        run: |
+          echo "$BGS_KEYSTORE_BASE64" | base64 --decode > "${RUNNER_TEMP}/bgs-apps.jks"
+          APKSIGNER=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -name "apksigner" | sort -V | tail -n 1)
+          APK_IN=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          "$APKSIGNER" sign --ks "${RUNNER_TEMP}/bgs-apps.jks" --ks-key-alias "$BGS_KEY_ALIAS" --ks-pass "env:BGS_KEYSTORE_PASSWORD" --key-pass "env:BGS_KEY_PASSWORD" --out "Object-Remover.apk" "$APK_IN"
+
+      - name: Publish Latest Release
+        if: github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v1.0.1"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "Object-Remover.apk" --clobber
+          else
+            gh release create "$TAG" "Object-Remover.apk" --title "Object Remover ${TAG}" --notes "Persistent signed release ${TAG} for seamless in-place updates."
+          fi
