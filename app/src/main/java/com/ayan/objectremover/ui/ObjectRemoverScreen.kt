@@ -1,8 +1,13 @@
 package com.ayan.objectremover.ui
 
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -43,6 +48,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -66,8 +72,26 @@ fun ObjectRemoverScreen(
     viewModel: ObjectRemoverViewModel = viewModel()
 ) {
     val state by viewModel.uiState.collectAsState()
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showModelDialog by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) {
+        viewModel.removeObject()
+    }
+
+    val startRemoveWithNotificationCheck = {
+        if (state.videoInfo != null &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            viewModel.removeObject()
+        }
+    }
 
     val photoPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -165,7 +189,7 @@ fun ObjectRemoverScreen(
                     onVideoScrub = viewModel::scrubVideo,
                     onToolChange = viewModel::setActiveTool,
                     onClearMask = viewModel::clearMask,
-                    onRemoveObject = viewModel::removeObject,
+                    onRemoveObject = startRemoveWithNotificationCheck,
                     onCompareChange = viewModel::setComparingOriginal,
                     onOpenModelSettings = { showModelDialog = true }
                 )
@@ -237,12 +261,23 @@ fun ObjectRemoverScreen(
                             Text(
                                 when {
                                     state.isProcessing && state.processingDetail != null ->
-                                        "Removing from video (${state.processingDetail})..."
+                                        "Removing in background (${state.processingDetail})..."
                                     state.isProcessing -> "Removing object..."
                                     else -> "Detecting object..."
                                 },
                                 style = MaterialTheme.typography.bodyMedium
                             )
+                            if (state.isProcessing && state.videoInfo != null) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    "You can switch apps or lock screen",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                TextButton(onClick = viewModel::cancelBackgroundProcessing) {
+                                    Text("Cancel")
+                                }
+                            }
                         }
                     }
                 }

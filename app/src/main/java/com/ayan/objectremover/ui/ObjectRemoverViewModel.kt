@@ -2,6 +2,7 @@ package com.ayan.objectremover.ui
 
 import android.app.Application
 import android.content.ContentValues
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -14,6 +15,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.runtime.Immutable
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.ayan.objectremover.inpaint.AutoObjectSelector
@@ -24,8 +26,9 @@ import com.ayan.objectremover.inpaint.ModelStatus
 import com.ayan.objectremover.inpaint.OnnxInpaintingEngine
 import com.ayan.objectremover.inpaint.VideoInfo
 import com.ayan.objectremover.inpaint.VideoObjectRemover
+import com.ayan.objectremover.inpaint.VideoProcessingService
 import java.io.File
-import java.io.FileInputStream
+import java.io.FileOutputStream
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -97,6 +100,22 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
 
     init {
         refreshModelStatus()
+        viewModelScope.launch {
+            VideoProcessingService.jobState.collect { bg ->
+                _uiState.update { state ->
+                    val completed = bg.completedMessage
+                    if (completed != null) {
+                        VideoProcessingService.clearCompletedMessage()
+                    }
+                    state.copy(
+                        isProcessing = bg.isRunning,
+                        processingProgress = if (bg.isRunning) bg.progress else 0f,
+                        processingDetail = if (bg.isRunning) bg.detail else null,
+                        statusMessage = completed ?: state.statusMessage
+                    )
+                }
+            }
+        }
     }
 
     fun refreshModelStatus() {
@@ -362,109 +381,33 @@ class ObjectRemoverViewModel(application: Application) : AndroidViewModel(applic
         state: ObjectRemoverUiState
     ) {
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isProcessing = true,
-                    processingProgress = 0.01f,
-                    processingDetail = "Preparing video..."
-                )
-            }
-
             val maskBitmap = withContext(Dispatchers.Default) {
                 renderMaskBitmap(previewFrame.width, previewFrame.height, state.maskActions)
             }
 
-            val engine = if (state.engineType == EngineType.ONNX_AI && state.modelStatus.isAvailable) {
-                onnxEngine
-            } else {
-                fastLocalEngine
-            }
-
-            val outDir = File(getApplication<Application>().cacheDir, "video_out").apply { mkdirs() }
-            val outFile = File(outDir, "ObjectRemover_${System.currentTimeMillis()}.mp4")
-
-            val result = videoRemover.processVideo(
-                videoInfo = videoInfo,
-                maskBitmap = maskBitmap,
-                engine = engine,
-                outputFile = outFile
-            ) { currentFrame, totalFrames ->
-                _uiState.update {
-                    it.copy(
-                        processingProgress = currentFrame.toFloat() / totalFrames.coerceAtLeast(1),
-                        processingDetail = "Frame $currentFrame / $totalFrames"
-                    )
+            val maskFile = File(getApplication<Application>().cacheDir, "pending_video_mask.png")
+            withContext(Dispatchers.IO) {
+                FileOutputStream(maskFile).use { out ->
+                    maskBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
                 }
             }
-
             maskBitmap.recycle()
 
-            result.onSuccess { file ->
-                val saved = withContext(Dispatchers.IO) {
-                    writeVideoToMediaStore(file)
-                }
-                file.delete()
-                _uiState.update {
-                    it.copy(
-                        isProcessing = false,
-                        processingProgress = 0f,
-                        processingDetail = null,
-                        statusMessage = if (saved) {
-                            "Video saved to Movies/ObjectRemover"
-                        } else {
-                            "Video processed, but failed to save to Gallery"
-                        }
-                    )
-                }
-            }.onFailure { err ->
-                outFile.delete()
-                _uiState.update {
-                    it.copy(
-                        isProcessing = false,
-                        processingProgress = 0f,
-                        processingDetail = null,
-                        statusMessage = "Video failed: ${err.message ?: "Unknown error"}"
-                    )
-                }
+            val intent = Intent(getApplication(), VideoProcessingService::class.java).apply {
+                action = VideoProcessingService.ACTION_START
+                putExtra(VideoProcessingService.EXTRA_VIDEO_URI, videoInfo.uri.toString())
+                putExtra(VideoProcessingService.EXTRA_MASK_PATH, maskFile.absolutePath)
+                putExtra(VideoProcessingService.EXTRA_ENGINE_TYPE, state.engineType.name)
             }
+            ContextCompat.startForegroundService(getApplication(), intent)
         }
     }
 
-    private fun writeVideoToMediaStore(videoFile: File): Boolean {
-        val resolver = getApplication<Application>().contentResolver
-        val filename = "ObjectRemover_${System.currentTimeMillis()}.mp4"
-        val values = ContentValues().apply {
-            put(MediaStore.Video.Media.DISPLAY_NAME, filename)
-            put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                put(
-                    MediaStore.Video.Media.RELATIVE_PATH,
-                    "${Environment.DIRECTORY_MOVIES}/ObjectRemover"
-                )
-                put(MediaStore.Video.Media.IS_PENDING, 1)
-            }
+    fun cancelBackgroundProcessing() {
+        val intent = Intent(getApplication(), VideoProcessingService::class.java).apply {
+            action = VideoProcessingService.ACTION_CANCEL
         }
-
-        val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return false
-
-        return try {
-            resolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(videoFile).use { input ->
-                    input.copyTo(out, bufferSize = 64 * 1024)
-                }
-            } ?: return false
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                values.clear()
-                values.put(MediaStore.Video.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-            }
-            true
-        } catch (_: Exception) {
-            resolver.delete(uri, null, null)
-            false
-        }
+        getApplication<Application>().startService(intent)
     }
 
     fun importOnnxModel(uri: Uri) {
